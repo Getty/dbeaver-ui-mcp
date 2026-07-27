@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dbeaver-ui-mcp"
+version = "0.1.0"
+description = "MCP-Server, der einen KI-Assistenten mit einer laufenden DBeaver-Installation verbindet"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+keywords = ["mcp", "dbeaver", "dbvr", "sql", "windows", "model-context-protocol"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+]
+dependencies = [
+    "fastmcp>=3.0.0",
+    "pydantic>=2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+dbeaver-ui-mcp = "dbeaver_ui_mcp.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Getty/dbeaver-ui-mcp"
+Issues = "https://github.com/Getty/dbeaver-ui-mcp/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dbeaver_ui_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
