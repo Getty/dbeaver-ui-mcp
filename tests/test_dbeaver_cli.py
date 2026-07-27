@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from dbeaver_ui_mcp import dbeaver_cli
@@ -114,6 +117,88 @@ class TestWriteSqlFile:
         # aus dem Stamm ableitbar sein.
         path = dbeaver_cli.write_sql_file(settings, "SELECT 1", "bestellung-4711")
         assert path.name == "bestellung-4711.sql"
+
+
+class TestRealProcess:
+    """Prüft den echten Prozessstart — mit dem Python-Interpreter als Programm.
+
+    Der Interpreter ist auf jedem System eine echte ausführbare Datei, unter
+    Windows eine ``.exe``. Damit lässt sich überall dasselbe prüfen, ohne
+    DBeaver zu installieren.
+    """
+
+    @pytest.fixture
+    def settings(self, tmp_path):
+        s = Settings()
+        s.dbeaver_path = Path(sys.executable)
+        s.scratch_dir = tmp_path
+        return s
+
+    def test_pipe_character_reaches_the_program_intact(self, settings):
+        """Die entscheidende Annahme hinter der -con-Syntax.
+
+        ``-con`` trennt seine Parameter mit ``|``. Solange das Programm eine
+        echte ausführbare Datei ist, gibt es keine Shell, die das Zeichen
+        deuten könnte — es kommt unverändert an. Genau das geht verloren, wenn
+        eine Batch-Datei dazwischensteht.
+        """
+        payload = "id=postgres-jdbc-abc|create=false|connect=true"
+        result = dbeaver_cli.run(
+            settings,
+            ["-c", "import sys; sys.stdout.write(sys.argv[1])", payload],
+        )
+        assert result.stdout == payload
+        assert result.ok
+
+    def test_nonzero_exit_raises(self, settings):
+        with pytest.raises(DBeaverCliError) as exc:
+            dbeaver_cli.run(settings, ["-c", "raise SystemExit(1)"])
+        assert exc.value.exit_code == 1
+
+    def test_zero_exit_is_ok(self, settings):
+        assert dbeaver_cli.run(settings, ["-c", "pass"]).ok
+
+    def test_timeout_counts_as_still_running(self, settings):
+        """Kaltstart: DBeaver läuft weiter, der Aufruf kehrt nicht zurück.
+
+        Der Prozess darf dabei nicht beendet werden — ein kill würde das
+        gerade gestartete DBeaver des Nutzers wieder abschießen.
+        """
+        settings.dbeaver_timeout = 0.3
+        result = dbeaver_cli.run(settings, ["-c", "import time; time.sleep(30)"])
+        assert result.still_running is True
+        assert result.ok
+        assert result.exit_code is None
+
+
+class TestShellWrapperRejection:
+    @pytest.fixture
+    def settings(self, tmp_path):
+        s = Settings()
+        s.scratch_dir = tmp_path
+        return s
+
+    @pytest.mark.parametrize("suffix", [".cmd", ".bat", ".CMD", ".BAT"])
+    def test_batch_files_are_rejected(self, settings, tmp_path, suffix):
+        wrapper = tmp_path / f"dbeaverc{suffix}"
+        wrapper.write_bytes(b"")
+        settings.dbeaver_path = wrapper
+
+        with pytest.raises(DBeaverCliError, match="[Bb]atch"):
+            dbeaver_cli.run(settings, ["-help"])
+
+    def test_message_names_the_way_out(self, settings, tmp_path):
+        wrapper = tmp_path / "dbeaverc.cmd"
+        wrapper.write_bytes(b"")
+        settings.dbeaver_path = wrapper
+
+        with pytest.raises(DBeaverCliError) as exc:
+            dbeaver_cli.run(settings, ["-help"])
+        assert "DBEAVER_MCP_DBEAVER_PATH" in str(exc.value)
+
+    def test_regular_executable_passes(self, settings):
+        settings.dbeaver_path = Path(sys.executable)
+        assert dbeaver_cli.run(settings, ["-c", "pass"]).ok
 
 
 class TestCliResult:

@@ -1,15 +1,21 @@
 """End-to-End-Tests über einen In-Memory-MCP-Client.
 
-Statt echte Programme aufzurufen, kommt ein Platzhalter zum Einsatz, der seine
-Argumente protokolliert. Damit lässt sich der vollständige Weg prüfen —
+Die Aufrufe an DBeaver und dbvr werden von einem Recorder abgefangen, der die
+Argumentlisten protokolliert. Damit lässt sich der vollständige Weg prüfen —
 Werkzeugaufruf, Verbindungsauflösung, SQL-Erzeugung, Kommandozeilenaufbau —
-und zwar plattformunabhängig, ohne Windows, DBeaver oder dbvr.
+auf jedem System, ohne DBeaver oder dbvr.
+
+Warum ein Recorder statt echter Platzhalterprogramme: Unter Windows müsste ein
+Platzhalter eine ``.cmd``-Datei sein, und die startet Windows über ``cmd.exe``.
+Die deutet das ``|`` in der ``-con``-Syntax als Pipe-Operator, wodurch der Test
+etwas ganz anderes prüfen würde als den echten Ablauf. Dass der Prozessstart
+selbst funktioniert, deckt ``test_dbeaver_cli.py`` mit einem echten Prozess ab.
 """
 
 from __future__ import annotations
 
 import json
-import stat
+import subprocess
 import sys
 
 import pytest
@@ -21,54 +27,53 @@ from dbeaver_ui_mcp.config import Settings
 
 from .test_workspace import SAMPLE, make_workspace
 
-# Ein Platzhalter, der seine Argumente nach $FAKE_LOG schreibt und sich
-# beendet — so wie dbeaverc es tut, wenn DBeaver bereits läuft.
-FAKE_BODY = """\
-import json, os, sys
-with open(os.environ["FAKE_LOG"], "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\\n")
-sys.stdout.write({stdout!r})
-sys.exit({exit_code})
-"""
+DBVR_OUTPUT = json.dumps([{"id": 4711, "total": 99}])
 
 
-def make_fake_executable(tmp_path, name, stdout="", exit_code=0):
-    """Legt ein ausführbares Platzhalterprogramm an.
+def make_fake_executable(tmp_path, name):
+    """Legt eine Datei an, die als Programm durchgeht.
 
-    Windows wertet keine Shebang-Zeile aus, deshalb kommt dort ein
-    ``.cmd``-Wrapper zum Einsatz, der den Python-Interpreter aufruft. Unter
-    POSIX genügt das Skript mit Shebang.
+    Ausgeführt wird sie nie — der Recorder fängt den Aufruf ab. Sie muss nur
+    existieren, damit die Pfadprüfung greift, und darf keine Batch-Endung
+    haben, weil die aus gutem Grund abgelehnt wird.
     """
-    body = FAKE_BODY.format(stdout=stdout, exit_code=exit_code)
-
-    if sys.platform == "win32":
-        script = tmp_path / f"{name}.py"
-        script.write_text(body, encoding="utf-8")
-
-        launcher = tmp_path / f"{name}.cmd"
-        launcher.write_text(
-            f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8"
-        )
-        return launcher
-
-    path = tmp_path / name
-    path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IRUSR)
+    suffix = ".exe" if sys.platform == "win32" else ""
+    path = tmp_path / f"{name}{suffix}"
+    path.write_bytes(b"")
     return path
 
 
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     """Baut eine vollständige Testumgebung und verdrahtet den Server damit."""
-    log = tmp_path / "calls.log"
-    monkeypatch.setenv("FAKE_LOG", str(log))
+    calls: list[list[str]] = []
+    behaviour = {"stdout": DBVR_OUTPUT, "exit_code": 0}
+
+    class FakePopen:
+        """Ersetzt subprocess.Popen für die DBeaver-Aufrufe."""
+
+        def __init__(self, argv, **kwargs):
+            calls.append(list(argv))
+            self.argv = argv
+            self.returncode = 0
+
+        def communicate(self, timeout=None):
+            return "", ""
+
+    def fake_run(argv, **kwargs):
+        """Ersetzt subprocess.run für die dbvr-Aufrufe."""
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, behaviour["exit_code"], behaviour["stdout"], ""
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     settings = Settings()
     settings.workspace = make_workspace(tmp_path, {"General": SAMPLE})
     settings.dbeaver_path = make_fake_executable(tmp_path, "dbeaverc")
-    settings.dbvr_path = make_fake_executable(
-        tmp_path, "dbvr", stdout=json.dumps([{"id": 4711, "total": 99}])
-    )
+    settings.dbvr_path = make_fake_executable(tmp_path, "dbvr")
     settings.scratch_dir = tmp_path / "scratch"
     settings.allow_autoexecute = False  # Keine Tastatureingaben im Test.
     settings.read_only = True
@@ -78,16 +83,18 @@ def env(tmp_path, monkeypatch):
     class Env:
         def __init__(self):
             self.settings = settings
-            self.log = log
+            self.behaviour = behaviour
 
         def calls(self):
-            if not self.log.exists():
-                return []
-            return [json.loads(line) for line in self.log.read_text().splitlines()]
+            """Alle Aufrufe, jeweils ohne das Programm an Position 0."""
+            return [argv[1:] for argv in calls]
 
         def last_call(self):
-            calls = self.calls()
-            return calls[-1] if calls else None
+            recorded = self.calls()
+            return recorded[-1] if recorded else None
+
+        def last_executable(self):
+            return calls[-1][0] if calls else None
 
     return Env()
 
@@ -298,11 +305,9 @@ class TestMetadata:
 
 
 class TestErrorPropagation:
-    async def test_failing_dbvr_becomes_tool_error(self, env, tmp_path, monkeypatch):
-        env.settings.dbvr_path = make_fake_executable(
-            tmp_path, "dbvr_fail", stdout="boom", exit_code=1
-        )
-        monkeypatch.setenv("FAKE_LOG", str(env.log))
+    async def test_failing_dbvr_becomes_tool_error(self, env):
+        env.behaviour["exit_code"] = 1
+        env.behaviour["stdout"] = "boom"
         with pytest.raises(ToolError):
             await call("db_query", connection="Produktion Readonly", sql="SELECT 1")
 
@@ -310,6 +315,25 @@ class TestErrorPropagation:
         env.settings.workspace = tmp_path / "gibtsnicht"
         with pytest.raises(ToolError):
             await call("db_list_connections")
+
+    async def test_missing_dbeaver_becomes_tool_error(self, env, tmp_path):
+        env.settings.dbeaver_path = tmp_path / "gibtsnicht.exe"
+        with pytest.raises(ToolError, match="DBEAVER_PATH"):
+            await call(
+                "dbeaver_open_table", connection="Produktion Readonly", table="orders"
+            )
+
+    async def test_batch_wrapper_is_rejected(self, env, tmp_path):
+        """Eine .cmd-Datei würde über cmd.exe laufen, die das '|' in der
+        -con-Syntax als Pipe-Operator deutet."""
+        wrapper = tmp_path / "dbeaverc.cmd"
+        wrapper.write_bytes(b"")
+        env.settings.dbeaver_path = wrapper
+
+        with pytest.raises(ToolError, match="[Bb]atch"):
+            await call(
+                "dbeaver_open_table", connection="Produktion Readonly", table="orders"
+            )
 
 
 class TestCliStatusEntryPoint:

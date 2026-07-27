@@ -115,6 +115,35 @@ def build_args(
     return args
 
 
+#: Dateiendungen, die Windows über ``cmd.exe`` startet.
+_SHELL_SUFFIXES = frozenset({".bat", ".cmd"})
+
+
+def _reject_shell_wrapper(executable: Path) -> None:
+    """Lehnt Batch-Dateien als DBeaver-Programm ab.
+
+    Startet Windows eine ``.bat`` oder ``.cmd``, schiebt es ``cmd.exe``
+    dazwischen — und die deutet das ``|`` in der ``-con``-Syntax als
+    Pipe-Operator. Aus ``id=x|create=false`` wird dann der Versuch, ein
+    Programm namens ``create`` auszuführen.
+
+    Hier wird bewusst abgelehnt statt escaped: Ein Escaping für ``cmd.exe``
+    richtig hinzubekommen ist notorisch fehleranfällig, und ein Fehler dabei
+    bedeutet nicht bloß eine kaputte Abfrage, sondern eine Stelle, an der
+    Werte in einer Shell ausgeführt werden. Der Ausweg für den Nutzer ist
+    einfach: auf die echte ausführbare Datei zeigen.
+    """
+    if executable.suffix.lower() in _SHELL_SUFFIXES:
+        raise DBeaverCliError(
+            2,
+            f"{executable.name} ist eine Batch-Datei. Windows startet solche "
+            "Dateien über cmd.exe, die das '|' in der -con-Syntax von DBeaver "
+            "als Pipe-Operator deuten würde. Bitte "
+            "DBEAVER_MCP_DBEAVER_PATH direkt auf dbeaverc.exe setzen.",
+            [str(executable)],
+        )
+
+
 def run(settings: Settings, args: list[str]) -> CliResult:
     """Ruft ``dbeaverc`` auf und wertet den Exit-Code aus.
 
@@ -124,6 +153,7 @@ def run(settings: Settings, args: list[str]) -> CliResult:
     gestartete DBeaver des Nutzers wieder abschießen.
     """
     executable = settings.require_dbeaver()
+    _reject_shell_wrapper(executable)
     argv = [str(executable), *args]
 
     kwargs: dict = {}
